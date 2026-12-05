@@ -38,6 +38,25 @@ description: |
         };
     };
 
+  Example for SPI peripheral (slave) mode (requires CONFIG_SPI_SLAVE=y):
+
+    &pinctrl {
+        spis3_default: spis3_default {
+            group1 {
+                pinmux = <ESP32_PINMUX(7, ESP_SPI3_CLK_IN, ESP_NOSIG)>,
+                         <ESP32_PINMUX(4, ESP_SPI3_CS0_IN, ESP_NOSIG)>,
+                         <ESP32_PINMUX(5, ESP_SPI3_D_IN, ESP_NOSIG)>,
+                         <ESP32_PINMUX(8, ESP_NOSIG, ESP_SPI3_Q_OUT)>;
+            };
+        };
+    };
+
+    &spi3 {
+        status = "okay";
+        pinctrl-0 = <&spis3_default>;
+        pinctrl-names = "default";
+    };
+
 compatible: "espressif,esp32-spi"
 
 include: [spi-controller.yaml, pinctrl-device.yaml]

@@ -374,12 +374,144 @@ free:
 	return err;
 }
 
+#ifdef CONFIG_SPI_SLAVE
+static inline size_t spi_esp32_slave_rx_align(const void *addr)
+{
+#if defined(CONFIG_SOC_SERIES_ESP32S3) || defined(CONFIG_SOC_SERIES_ESP32S2)
+	return esp_ptr_internal(addr) ? 4U : 64U;
+#else
+	ARG_UNUSED(addr);
+	return 4U;
+#endif
+}
+
+static void spi_esp32_slave_free_bufs(struct spi_esp32_data *data)
+{
+	if (data->slave_tx_buf_alloc) {
+		k_free(data->slave_tx_buf);
+		data->slave_tx_buf_alloc = false;
+	}
+	data->slave_tx_buf = NULL;
+
+	if (data->slave_rx_buf_alloc) {
+		k_free(data->slave_rx_buf);
+		data->slave_rx_buf_alloc = false;
+	}
+	data->slave_rx_buf = NULL;
+	data->slave_rx_buf_len = 0;
+	data->slave_rx_direct = false;
+}
+
+static void IRAM_ATTR spi_esp32_slave_dma_stop(const struct device *dev)
+{
+	const struct spi_esp32_config *cfg = dev->config;
+	struct spi_esp32_data *data = dev->data;
+
+#if defined(SOC_GDMA_SUPPORTED)
+	if (data->slave_rx_buf != NULL) {
+		dma_stop(cfg->dma_dev, cfg->dma_rx_ch);
+	}
+	if (data->slave_tx_buf != NULL) {
+		dma_stop(cfg->dma_dev, cfg->dma_tx_ch);
+	}
+#else
+	spi_dev_t *hw = data->hal.hw;
+
+	ARG_UNUSED(cfg);
+	hw->dma_in_link.stop = 1;
+	hw->dma_out_link.stop = 1;
+	spi_dma_ll_rx_reset((spi_dma_dev_t *)hw, 0);
+	spi_dma_ll_tx_reset((spi_dma_dev_t *)hw, 0);
+#endif
+}
+
+static void IRAM_ATTR spi_esp32_slave_pack_tx(struct spi_context *ctx, uint8_t dfs, uint8_t *dst,
+					      size_t total_bytes)
+{
+	size_t offset = 0;
+
+	while (offset < total_bytes && spi_context_tx_on(ctx)) {
+		size_t copy_bytes = MIN(ctx->tx_len * dfs, total_bytes - offset);
+
+		if (ctx->tx_buf != NULL) {
+			memcpy(&dst[offset], ctx->tx_buf, copy_bytes);
+		}
+		offset += copy_bytes;
+		spi_context_update_tx(ctx, dfs, copy_bytes / dfs);
+	}
+}
+
+static void IRAM_ATTR spi_esp32_slave_unpack_rx(struct spi_context *ctx, uint8_t dfs,
+						const uint8_t *src, size_t rx_bytes)
+{
+	size_t offset = 0;
+
+	while (offset < rx_bytes && spi_context_rx_on(ctx)) {
+		size_t copy_bytes = MIN(ctx->rx_len * dfs, rx_bytes - offset);
+
+		if (ctx->rx_buf != NULL) {
+			memcpy(ctx->rx_buf, &src[offset], copy_bytes);
+		}
+		offset += copy_bytes;
+		spi_context_update_rx(ctx, dfs, copy_bytes / dfs);
+	}
+}
+#endif
+
 #ifdef CONFIG_SPI_ESP32_INTERRUPT
 static void IRAM_ATTR spi_esp32_isr(void *arg)
 {
 	const struct device *dev = (const struct device *)arg;
 	const struct spi_esp32_config *cfg = dev->config;
 	struct spi_esp32_data *data = dev->data;
+
+#ifdef CONFIG_SPI_SLAVE
+	if (spi_context_is_slave(&data->ctx)) {
+		spi_dev_t *hw = data->hal.hw;
+		struct spi_context *ctx = &data->ctx;
+		uint32_t rcv_bitlen;
+		size_t rx_bytes;
+		size_t rx_frames;
+		size_t rx_frame_bytes;
+
+		spi_ll_disable_int(hw);
+		spi_ll_clear_int_stat(hw);
+
+		rcv_bitlen = spi_ll_slave_get_rcv_bitlen(hw);
+		if (data->slave_bitlen > 0 && rcv_bitlen == data->slave_bitlen - 1) {
+			rcv_bitlen++;
+		}
+
+		rx_bytes = MIN(rcv_bitlen / 8, data->slave_rx_max_bytes);
+		rx_frames = rx_bytes / data->dfs;
+		rx_frame_bytes = rx_frames * data->dfs;
+
+		if (cfg->dma_enabled) {
+			spi_esp32_slave_dma_stop(dev);
+
+			if (data->slave_rx_buf != NULL && rx_frame_bytes > 0) {
+#if defined(CONFIG_SOC_SERIES_ESP32S3) || defined(CONFIG_SOC_SERIES_ESP32S2)
+				(void)esp_cache_msync(data->slave_rx_buf, data->slave_rx_buf_len,
+						      ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+#endif
+				if (data->slave_rx_direct) {
+					spi_context_update_rx(ctx, data->dfs, rx_frames);
+				} else {
+					spi_esp32_slave_unpack_rx(
+						ctx, data->dfs, data->slave_rx_buf, rx_frame_bytes);
+				}
+			}
+		} else if (rx_frame_bytes > 0) {
+			uint8_t rx_fifo[SOC_SPI_MAXIMUM_BUFFER_SIZE];
+
+			spi_ll_read_buffer(hw, rx_fifo, rx_frame_bytes << 3);
+			spi_esp32_slave_unpack_rx(ctx, data->dfs, rx_fifo, rx_frame_bytes);
+		}
+
+		spi_context_complete(ctx, dev, 0);
+		return;
+	}
+#endif
 
 	do {
 		spi_esp32_transfer(dev);
@@ -516,6 +648,58 @@ static inline uint8_t spi_esp32_get_line_mode(uint16_t operation)
 	return 1;
 }
 
+#ifdef CONFIG_SPI_SLAVE
+static int IRAM_ATTR spi_esp32_configure_slave(const struct device *dev,
+					       const struct spi_config *spi_cfg)
+{
+	const struct spi_esp32_config *cfg = dev->config;
+	struct spi_esp32_data *data = dev->data;
+	spi_dev_t *hw = data->hal.hw;
+	bool lsbfirst = (spi_cfg->operation & SPI_TRANSFER_LSB) != 0;
+	int mode = 0;
+
+	if (spi_cfg->operation & SPI_CS_ACTIVE_HIGH) {
+		LOG_ERR("Active-high CS not supported in slave mode");
+		return -ENOTSUP;
+	}
+
+	if (spi_cfg->operation & SPI_FRAME_FORMAT_TI) {
+		LOG_ERR("TI frame format not supported in slave mode");
+		return -ENOTSUP;
+	}
+
+	if (spi_esp32_get_line_mode(spi_cfg->operation) != 1) {
+		LOG_ERR("Extended line modes not supported in slave mode");
+		return -ENOTSUP;
+	}
+
+	if (SPI_WORD_SIZE_GET(spi_cfg->operation) != 8) {
+		LOG_ERR("Only 8-bit word size is supported in slave mode");
+		return -ENOTSUP;
+	}
+
+	if (SPI_MODE_GET(spi_cfg->operation) & SPI_MODE_CPHA) {
+		mode = BIT(0);
+	}
+	if (SPI_MODE_GET(spi_cfg->operation) & SPI_MODE_CPOL) {
+		mode |= BIT(1);
+	}
+
+	spi_ll_slave_init(hw);
+	spi_ll_set_rx_lsbfirst(hw, lsbfirst);
+	spi_ll_set_tx_lsbfirst(hw, lsbfirst);
+	spi_ll_slave_set_mode(hw, mode, cfg->dma_enabled);
+
+	spi_ll_disable_int(hw);
+	spi_ll_clear_int_stat(hw);
+
+	data->is_slave = true;
+	data->ctx.config = spi_cfg;
+
+	return 0;
+}
+#endif
+
 static int IRAM_ATTR spi_esp32_configure(const struct device *dev,
 					 const struct spi_config *spi_cfg)
 {
@@ -529,15 +713,8 @@ static int IRAM_ATTR spi_esp32_configure(const struct device *dev,
 		return 0;
 	}
 
-	ctx->config = spi_cfg;
-
 	if (spi_cfg->operation & SPI_HALF_DUPLEX) {
 		LOG_ERR("Half-duplex not supported");
-		return -ENOTSUP;
-	}
-
-	if (spi_cfg->operation & SPI_OP_MODE_SLAVE) {
-		LOG_ERR("Slave mode not supported");
 		return -ENOTSUP;
 	}
 
@@ -545,6 +722,24 @@ static int IRAM_ATTR spi_esp32_configure(const struct device *dev,
 		LOG_ERR("Loopback mode is not supported");
 		return -ENOTSUP;
 	}
+
+	if (spi_cfg->operation & SPI_OP_MODE_SLAVE) {
+#ifdef CONFIG_SPI_SLAVE
+		return spi_esp32_configure_slave(dev, spi_cfg);
+#else
+		LOG_ERR("Slave mode not supported");
+		return -ENOTSUP;
+#endif
+	}
+
+#ifdef CONFIG_SPI_SLAVE
+	if (data->is_slave) {
+		spi_ll_master_init(hal->hw);
+		data->is_slave = false;
+	}
+#endif
+
+	ctx->config = spi_cfg;
 
 	/*
 	 * CS handling:
@@ -643,6 +838,186 @@ static inline uint8_t spi_esp32_get_frame_size(const struct spi_config *spi_cfg)
 	return dfs;
 }
 
+#ifdef CONFIG_SPI_SLAVE
+static int spi_esp32_slave_start(const struct device *dev)
+{
+	const struct spi_esp32_config *cfg = dev->config;
+	struct spi_esp32_data *data = dev->data;
+	struct spi_context *ctx = &data->ctx;
+	spi_dev_t *hw = data->hal.hw;
+	size_t max_buf_sz =
+		cfg->dma_enabled ? SPI_DMA_MAX_BUFFER_SIZE : SOC_SPI_MAXIMUM_BUFFER_SIZE;
+	size_t tx_total = spi_context_tx_len_left(ctx, data->dfs);
+	size_t rx_total = spi_context_rx_len_left(ctx, data->dfs);
+	size_t transfer_len_bytes = MAX(tx_total, rx_total);
+	int err = 0;
+
+	/* Release any bounce buffers retained from a previous async transfer */
+	spi_esp32_slave_free_bufs(data);
+
+	if (tx_total > max_buf_sz || rx_total > max_buf_sz) {
+		LOG_ERR("Slave transfer length exceeds maximum (%zu bytes)", max_buf_sz);
+		return -EMSGSIZE;
+	}
+
+	data->slave_rx_max_bytes = rx_total;
+	data->slave_bitlen = transfer_len_bytes << 3;
+	ctx->recv_frames = 0;
+
+	spi_ll_slave_reset(hw);
+	spi_ll_slave_set_rx_bitlen(hw, data->slave_bitlen);
+	spi_ll_slave_set_tx_bitlen(hw, data->slave_bitlen);
+
+	if (cfg->dma_enabled) {
+		if (rx_total > 0) {
+			size_t rx_align =
+				(ctx->rx_buf != NULL) ? spi_esp32_slave_rx_align(ctx->rx_buf) : 4U;
+
+			if (ctx->rx_count == 1 && ctx->rx_buf != NULL &&
+			    esp_ptr_dma_capable(ctx->rx_buf) &&
+			    (((uintptr_t)ctx->rx_buf % rx_align) == 0) &&
+			    ((rx_total % rx_align) == 0)) {
+				data->slave_rx_buf = ctx->rx_buf;
+				data->slave_rx_buf_len = rx_total;
+				data->slave_rx_buf_alloc = false;
+				data->slave_rx_direct = true;
+			} else {
+#if defined(CONFIG_SOC_SERIES_ESP32S3) || defined(CONFIG_SOC_SERIES_ESP32S2)
+				size_t bounce_align = 64U;
+#else
+				size_t bounce_align = 4U;
+#endif
+				size_t rx_buf_len = ROUND_UP(rx_total, bounce_align);
+
+				data->slave_rx_buf = k_aligned_alloc(bounce_align, rx_buf_len);
+				if (data->slave_rx_buf == NULL) {
+					LOG_ERR("Error allocating slave DMA RX buffer");
+					err = -ENOMEM;
+					goto err_free;
+				}
+				memset(data->slave_rx_buf, 0, rx_buf_len);
+				data->slave_rx_buf_len = rx_buf_len;
+				data->slave_rx_buf_alloc = true;
+				data->slave_rx_direct = false;
+			}
+		}
+
+		if (tx_total > 0) {
+			if (ctx->tx_count == 1 && ctx->tx_buf != NULL &&
+			    tx_total == transfer_len_bytes && esp_ptr_dma_capable(ctx->tx_buf)) {
+				data->slave_tx_buf = (uint8_t *)ctx->tx_buf;
+				data->slave_tx_buf_alloc = false;
+				spi_context_update_tx(ctx, data->dfs, tx_total / data->dfs);
+			} else {
+				size_t tx_buf_len = ROUND_UP(transfer_len_bytes, 4);
+
+				data->slave_tx_buf = k_calloc(tx_buf_len, sizeof(uint8_t));
+				if (data->slave_tx_buf == NULL) {
+					LOG_ERR("Error allocating slave DMA TX buffer");
+					err = -ENOMEM;
+					goto err_free;
+				}
+				data->slave_tx_buf_alloc = true;
+				spi_esp32_slave_pack_tx(ctx, data->dfs, data->slave_tx_buf,
+							tx_total);
+			}
+#if defined(CONFIG_SOC_SERIES_ESP32S3) || defined(CONFIG_SOC_SERIES_ESP32S2)
+			(void)esp_cache_msync(data->slave_tx_buf, transfer_len_bytes,
+					      ESP_CACHE_MSYNC_FLAG_DIR_C2M |
+						      ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+#endif
+		}
+
+#if defined(SOC_GDMA_SUPPORTED)
+		if (data->slave_rx_buf != NULL) {
+			err = spi_esp32_gdma_config(dev, SPI_DMA_RX, data->slave_rx_buf,
+						    data->slave_rx_buf_len);
+			if (err != 0) {
+				goto err_free;
+			}
+		}
+
+		if (data->slave_tx_buf != NULL) {
+			err = spi_esp32_gdma_config(dev, SPI_DMA_TX, data->slave_tx_buf,
+						    transfer_len_bytes);
+			if (err != 0) {
+				goto err_free;
+			}
+		}
+
+		if (data->slave_rx_buf != NULL) {
+			spi_ll_dma_rx_fifo_reset(hw);
+			spi_ll_infifo_full_clr(hw);
+			spi_ll_dma_rx_enable(hw, 1);
+
+			err = spi_esp32_gdma_start(dev, SPI_DMA_RX);
+			if (err != 0) {
+				goto err_free;
+			}
+		} else {
+			spi_ll_dma_rx_enable(hw, 0);
+		}
+
+		if (data->slave_tx_buf != NULL) {
+			spi_ll_dma_tx_fifo_reset(hw);
+			spi_ll_outfifo_empty_clr(hw);
+			spi_ll_dma_tx_enable(hw, 1);
+
+			err = spi_esp32_gdma_start(dev, SPI_DMA_TX);
+			if (err != 0) {
+				if (data->slave_rx_buf != NULL) {
+					dma_stop(cfg->dma_dev, cfg->dma_rx_ch);
+				}
+				goto err_free;
+			}
+		} else {
+			spi_ll_dma_tx_enable(hw, 0);
+		}
+#else /* !SOC_GDMA_SUPPORTED - ESP32/ESP32-S2 integrated SPI-DMA */
+		if (data->slave_rx_buf != NULL) {
+			spi_esp32_dma_rx_start(dev, data->slave_rx_buf, data->slave_rx_buf_len);
+#if defined(CONFIG_SOC_SERIES_ESP32)
+		} else {
+			/* ESP32: RX DMA channel must be running for TX-only full-duplex
+			 * transfers, otherwise DMA does not operate correctly.
+			 */
+			spi_ll_dma_rx_enable(hw, 1);
+			spi_dma_ll_rx_start((spi_dma_dev_t *)hw, 0, NULL);
+#endif
+		}
+
+		if (data->slave_tx_buf != NULL) {
+			spi_esp32_dma_tx_start(dev, data->slave_tx_buf, transfer_len_bytes);
+		}
+#endif /* SOC_GDMA_SUPPORTED */
+	} else {
+		if (tx_total > 0) {
+			uint8_t tx_fifo[SOC_SPI_MAXIMUM_BUFFER_SIZE] = {0};
+
+			spi_esp32_slave_pack_tx(ctx, data->dfs, tx_fifo, tx_total);
+			spi_ll_write_buffer(hw, tx_fifo, transfer_len_bytes << 3);
+		}
+
+		spi_ll_cpu_tx_fifo_reset(hw);
+		spi_ll_cpu_rx_fifo_reset(hw);
+	}
+
+	spi_ll_enable_mosi(hw, rx_total > 0);
+	spi_ll_enable_miso(hw, tx_total > 0);
+
+	spi_ll_clear_int_stat(hw);
+	spi_ll_enable_int(hw);
+	spi_ll_user_start(hw);
+
+	return 0;
+
+err_free:
+	spi_esp32_slave_free_bufs(data);
+
+	return err;
+}
+#endif
+
 static int transceive(const struct device *dev,
 		      const struct spi_config *spi_cfg,
 		      const struct spi_buf_set *tx_bufs,
@@ -674,6 +1049,24 @@ static int transceive(const struct device *dev,
 	if (ret) {
 		goto done;
 	}
+
+#ifdef CONFIG_SPI_SLAVE
+	if (spi_context_is_slave(&data->ctx)) {
+		if (spi_context_tx_len_left(&data->ctx, data->dfs) == 0 &&
+		    spi_context_rx_len_left(&data->ctx, data->dfs) == 0) {
+			goto done;
+		}
+
+		ret = spi_esp32_slave_start(dev);
+		if (ret == 0) {
+			ret = spi_context_wait_for_completion(&data->ctx);
+			if (!asynchronous) {
+				spi_esp32_slave_free_bufs(data);
+			}
+		}
+		goto done;
+	}
+#endif
 
 	spi_context_cs_control(&data->ctx, true);
 
@@ -720,6 +1113,21 @@ static int spi_esp32_release(const struct device *dev,
 			     const struct spi_config *config)
 {
 	struct spi_esp32_data *data = dev->data;
+
+#ifdef CONFIG_SPI_SLAVE
+	if (data->is_slave) {
+		const struct spi_esp32_config *cfg = dev->config;
+		spi_dev_t *hw = data->hal.hw;
+
+		spi_ll_disable_int(hw);
+		spi_ll_clear_int_stat(hw);
+		if (cfg->dma_enabled) {
+			spi_esp32_slave_dma_stop(dev);
+		}
+		spi_ll_slave_reset(hw);
+		spi_esp32_slave_free_bufs(data);
+	}
+#endif
 
 	spi_context_unlock_unconditionally(&data->ctx);
 

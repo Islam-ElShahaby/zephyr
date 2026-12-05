@@ -66,6 +66,17 @@ struct spi_esp32_data {
 	spi_hal_trans_config_t trans_config;
 	uint8_t dfs;
 	uint32_t clock_source_hz;
+#ifdef CONFIG_SPI_SLAVE
+	bool is_slave;
+	size_t slave_rx_max_bytes;
+	size_t slave_bitlen;
+	uint8_t *slave_tx_buf;
+	uint8_t *slave_rx_buf;
+	size_t slave_rx_buf_len;
+	bool slave_tx_buf_alloc;
+	bool slave_rx_buf_alloc;
+	bool slave_rx_direct;
+#endif
 };
 
 #endif /* ZEPHYR_DRIVERS_SPI_ESP32_SPIM_H_ */

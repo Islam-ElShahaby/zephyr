@@ -4,11 +4,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 menuconfig ESP32_SPIM
-	bool "ESP32 SPI Master driver"
+	bool "ESP32 SPI driver"
 	default y
 	depends on DT_HAS_ESPRESSIF_ESP32_SPI_ENABLED
+	select SPI_ESP32_INTERRUPT if SPI_SLAVE
 	help
-	  Enables support for ESP32 SPI Master driver.
+	  Enables support for ESP32 SPI driver.
 
 if ESP32_SPIM
 
@@ -16,5 +17,10 @@ config SPI_ESP32_INTERRUPT
 	bool "ESP32 SPI interrupt mode"
 	help
 	  Enables interrupt support for ESP32 SPI driver.
+
+config HEAP_MEM_POOL_ADD_SIZE_ESP32_SPI
+	def_int 8192
+	depends on SPI_SLAVE
+	depends on $(dt_compat_any_has_prop,$(DT_COMPAT_ESPRESSIF_ESP32_SPI),dma-enabled,True)
 
 endif # ESP32_SPIM
