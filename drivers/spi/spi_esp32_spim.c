@@ -236,8 +236,8 @@ static int IRAM_ATTR spi_esp32_transfer(const struct device *dev)
 	/* keep cs line active until last transmission */
 	hal_trans->cs_keep_active =
 		(UTIL_OR(IS_ENABLED(DT_SPI_CTX_HAS_NO_CS_GPIOS), (ctx->num_cs_gpios == 0)) &&
-		 (ctx->rx_count > 1 || ctx->tx_count > 1 || ctx->rx_len > transfer_len_frames ||
-		  ctx->tx_len > transfer_len_frames));
+		 (spi_context_rx_len_left(ctx, data->dfs) > transfer_len_bytes ||
+		  spi_context_tx_len_left(ctx, data->dfs) > transfer_len_bytes));
 
 	/* configure SPI */
 	spi_hal_setup_trans(hal, hal_dev, hal_trans);
