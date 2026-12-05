@@ -1,0 +1,42 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Test requires following loopbacks (spi2 controller <-> spi3 peripheral):
+ * SCK:  GPIO12 - GPIO7
+ * MISO: GPIO13 - GPIO8
+ * MOSI: GPIO11 - GPIO5
+ * CS:   GPIO10 - GPIO4
+ */
+
+#include <zephyr/dt-bindings/pinctrl/esp-pinctrl-common.h>
+#include <zephyr/dt-bindings/pinctrl/esp32s3-gpio-sigmap.h>
+
+&pinctrl {
+	spis3_default: spis3_default {
+		group1 {
+			pinmux = <ESP32_PINMUX(7, ESP_SPI3_CLK_IN, ESP_NOSIG)>,
+				 <ESP32_PINMUX(4, ESP_SPI3_CS0_IN, ESP_NOSIG)>,
+				 <ESP32_PINMUX(5, ESP_SPI3_D_IN, ESP_NOSIG)>,
+				 <ESP32_PINMUX(8, ESP_NOSIG, ESP_SPI3_Q_OUT)>;
+		};
+	};
+};
+
+&spi2 {
+	status = "okay";
+
+	dut_spi_dt: test-spi-dev@0 {
+		compatible = "vnd,spi-device";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+	};
+};
+
+dut_spis: &spi3 {
+	status = "okay";
+	pinctrl-0 = <&spis3_default>;
+	pinctrl-names = "default";
+};

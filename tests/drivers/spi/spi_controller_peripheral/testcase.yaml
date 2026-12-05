@@ -18,6 +18,7 @@ common:
     - nrf54lm20dk/nrf54lm20b/cpuapp
     - nrf7120dk/nrf7120/cpuapp
     - ophelia4ev/nrf54l15/cpuapp
+    - weact_esp32s3_mini/esp32s3/procpu
 
 tests:
   drivers.spi.spi_mode0:
@@ -93,6 +94,7 @@ tests:
       - nrf54lm20dk/nrf54lm20b/cpuapp
       - nrf7120dk/nrf7120/cpuapp
       - ophelia4ev/nrf54l15/cpuapp
+      - weact_esp32s3_mini/esp32s3/procpu
 
   drivers.spi.spis_fast:
     # SPIS120 instance occupies P6 which is not available on nRF54H20 DK pin headers
@@ -110,6 +112,7 @@ tests:
       - nrf54lm20dk/nrf54lm20b/cpuapp
       - nrf7120dk/nrf7120/cpuapp
       - ophelia4ev/nrf54l15/cpuapp
+      - weact_esp32s3_mini/esp32s3/procpu
 
   drivers.spi.pm_runtime:
     extra_configs:
@@ -133,6 +136,7 @@ tests:
       - nrf54h20dk/nrf54h20/cpurad
       - nrf54h20dk/nrf54h20/cpuppr
       - ophelia4ev/nrf54l15/cpuapp
+      - weact_esp32s3_mini/esp32s3/procpu
       - nrf7120dk/nrf7120/cpuapp
 
   drivers.spi.direct_xfer:
